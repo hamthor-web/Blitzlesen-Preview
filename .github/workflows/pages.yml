@@ -28,6 +28,7 @@ jobs:
       contents: read
     outputs:
       changed: ${{ steps.package.outputs.changed }}
+      manifest_sha: ${{ steps.package.outputs.manifest_sha }}
     steps:
       - name: Offene interne Pull Requests als statische Vorschauen verpacken
         id: package
@@ -38,6 +39,7 @@ jobs:
           set -euo pipefail
           gh api --paginate --slurp "repos/$SOURCE_REPO/pulls?state=open&base=main&per_page=100" > "$RUNNER_TEMP/pulls.json"
           python3 - <<'PY'
+          import hashlib
           import io
           import json
           import os
@@ -121,7 +123,10 @@ jobs:
               if not (target / "index.html").is_file():
                   raise RuntimeError(f"PR {number} hat keine Startseite")
               (target / "preview-commit.txt").write_text(sha + "\n")
-          (site / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+          manifest_bytes = (json.dumps(manifest, sort_keys=True) + "\n").encode()
+          (site / "manifest.json").write_bytes(manifest_bytes)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"manifest_sha={hashlib.sha256(manifest_bytes).hexdigest()}", file=output)
           PY
       - name: Pages-Artefakt hochladen
         if: steps.package.outputs.changed == 'true'
@@ -146,7 +151,15 @@ jobs:
       - name: Ausgelieferte Adresse prüfen
         env:
           DEPLOYED_URL: ${{ steps.deployment.outputs.page_url }}
+          MANIFEST_SHA: ${{ needs.prepare.outputs.manifest_sha }}
         run: |
           test "${DEPLOYED_URL%/}/" = "$PREVIEW_URL"
-          curl --fail --silent --show-error --retry 5 --retry-all-errors "$PREVIEW_URL"manifest.json |
-            jq -e '.format == 1 and (.pulls | type == "object")'
+          set -euo pipefail
+          for attempt in {1..12}; do
+            if curl --fail --silent --show-error --max-time 10 "${PREVIEW_URL}manifest.json?check=$GITHUB_RUN_ID-$attempt" -o manifest.json &&
+              printf '%s  manifest.json\n' "$MANIFEST_SHA" | sha256sum --check; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
