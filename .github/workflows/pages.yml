@@ -1,0 +1,152 @@
+name: Blitzlesen-Vorschauen
+
+on:
+  push:
+    branches: [main]
+  repository_dispatch:
+    types: [blitzlesen-pr]
+  workflow_dispatch:
+  schedule:
+    - cron: '11,26,41,56 * * * *'
+
+concurrency:
+  group: blitzlesen-preview-pages
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  SOURCE_REPO: hamthor-web/Blitzlesen
+  PREVIEW_URL: https://hamthor-web.github.io/Blitzlesen-Preview/
+  PRODUCTION_URL: https://blitzlesen.heike-amthor.de/
+  TRUSTED_AUTHORS: hamthor-web
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.package.outputs.changed }}
+    steps:
+      - name: Offene interne Pull Requests als statische Vorschauen verpacken
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$SOURCE_REPO/pulls?state=open&base=main&per_page=100" > "$RUNNER_TEMP/pulls.json"
+          python3 - <<'PY'
+          import io
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import tarfile
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["SOURCE_REPO"]
+          trusted = set(os.environ["TRUSTED_AUTHORS"].split())
+          pulls = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "pulls.json").read_text())
+          site = pathlib.Path("site")
+          site.mkdir()
+          (site / "index.html").write_text('<!doctype html><meta charset="utf-8"><title>Blitzlesen-Vorschauen</title><h1>Blitzlesen-Vorschauen</h1>')
+          extensions = {".html", ".css", ".js", ".json", ".webmanifest", ".png", ".jpg",
+                        ".jpeg", ".webp", ".svg", ".gif", ".ico", ".avif", ".mp3",
+                        ".ogg", ".wav", ".m4a", ".mp4", ".webm", ".woff", ".woff2"}
+          preview_url = os.environ["PREVIEW_URL"]
+          production_url = os.environ["PRODUCTION_URL"]
+          manifest = {"format": 1, "pulls": {}}
+          for page in pulls:
+              for pull in page:
+                  head = pull["head"]
+                  if ((head.get("repo") or {}).get("full_name") != repo
+                          or pull["user"]["login"] not in trusted):
+                      continue
+                  number, sha = pull["number"], head["sha"]
+                  if not isinstance(number, int) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+                      raise ValueError("Ungültige Pull-Request-Identität")
+                  manifest["pulls"][str(number)] = sha
+
+          try:
+              with urllib.request.urlopen(preview_url + "manifest.json", timeout=15) as response:
+                  if response.url != preview_url + "manifest.json":
+                      raise RuntimeError("Die Vorschauadresse leitet um")
+                  current = json.load(response)
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              current = None
+          except json.JSONDecodeError:
+              current = None
+          with urllib.request.urlopen(production_url, timeout=30) as response:
+              from urllib.parse import urlsplit
+              if urlsplit(response.url).netloc == urlsplit(preview_url).netloc:
+                  raise RuntimeError("Vorschau und Produktion teilen sich den Host")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"changed={str(current != manifest).lower()}", file=output)
+          if current == manifest:
+              raise SystemExit(0)
+
+          for number, sha in manifest["pulls"].items():
+              target = site / f"pr-{number}"
+              target.mkdir()
+              data = subprocess.check_output(["gh", "api", f"repos/{repo}/tarball/{sha}"])
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                  for member in archive:
+                      parts = pathlib.PurePosixPath(member.name).parts[1:]
+                      if not member.isfile() or not parts or any(part.startswith(".") for part in parts):
+                          continue
+                      relative = pathlib.PurePosixPath(*parts)
+                      if relative.suffix.lower() not in extensions:
+                          continue
+                      destination = target / relative
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      if relative == pathlib.PurePosixPath("sw.js"):
+                          # Preview requests always go to the server. An old registration
+                          # can neither serve a stale deployment nor keep a closed PR live.
+                          destination.write_text(
+                              "self.addEventListener('install', () => self.skipWaiting());\n"
+                              "self.addEventListener('activate', event => "
+                              "event.waitUntil(self.registration.unregister()));\n"
+                          )
+                      else:
+                          with archive.extractfile(member) as source, destination.open("wb") as file:
+                              shutil.copyfileobj(source, file)
+              if not (target / "index.html").is_file():
+                  raise RuntimeError(f"PR {number} hat keine Startseite")
+              (target / "preview-commit.txt").write_text(sha + "\n")
+          (site / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+          PY
+      - name: Pages-Artefakt hochladen
+        if: steps.package.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Vorschauen veröffentlichen
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Ausgelieferte Adresse prüfen
+        env:
+          DEPLOYED_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          test "${DEPLOYED_URL%/}/" = "$PREVIEW_URL"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors "$PREVIEW_URL"manifest.json |
+            jq -e '.format == 1 and (.pulls | type == "object")'
