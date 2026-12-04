@@ -6,8 +6,6 @@ on:
   repository_dispatch:
     types: [blitzlesen-pr]
   workflow_dispatch:
-  schedule:
-    - cron: '11,26,41,56 * * * *'
 
 concurrency:
   group: blitzlesen-preview-pages
